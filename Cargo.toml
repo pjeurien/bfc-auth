@@ -1,16 +1,25 @@
 [package]
 name = "bfc-auth"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Unified Keycloak OIDC, session cookie, CSRF Origin, internal MCP auth, and audit library for Big Office Rust backends."
+license = "MIT"
+description = "Unified Keycloak OIDC, encrypted SQLite session persistence, CSRF Origin, internal MCP auth, and audit library for Big Office Rust backends."
 
 [dependencies]
+aes-gcm = "0.10.3"
 axum = "0.8"
 base64 = "0.22"
+hex = "0.4"
 openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
 tracing = "0.1"
 url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
