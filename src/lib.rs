@@ -219,6 +219,7 @@ fn restore_sessions(
                 sub,
                 username,
                 is_admin,
+                email: None,
                 expires_at: now_instant + Duration::from_secs(remaining),
                 expires_at_unix: exp_unix,
                 refresh_token: Some(refresh_token),
@@ -243,6 +244,22 @@ type OidcClient = CoreClient<
 >;
 
 #[derive(Clone, Debug)]
+pub struct AuditEvent {
+    pub app: &'static str,
+    pub actor_id: String,
+    pub actor_name: String,
+    pub session_id: String,
+    pub action: String,
+    pub severity: String,
+    pub status: String,
+    pub ip: String,
+    pub summary: String,
+    pub metadata: serde_json::Value,
+}
+
+pub type AuditSink = Arc<dyn Fn(AuditEvent) + Send + Sync>;
+
+#[derive(Clone)]
 pub struct AuthConfig {
     /// Environment variable prefix, e.g. `"BIG_BOOKMARKS"`.
     pub env_prefix: &'static str,
@@ -260,6 +277,8 @@ pub struct AuthConfig {
     /// Whether `Authorization: Bearer <token>` is validated via OIDC `/userinfo`
     /// (for native desktop clients like Big Office Suite; default: false).
     pub allow_bearer_auth: bool,
+    /// Optional local audit sink (used by `big-audit` to record events directly in its own DB).
+    pub audit_sink: Option<AuditSink>,
 }
 
 impl AuthConfig {
@@ -277,6 +296,7 @@ impl AuthConfig {
             allow_internal_headers: true,
             request_offline_access: false,
             allow_bearer_auth: false,
+            audit_sink: None,
         }
     }
 
@@ -294,6 +314,11 @@ impl AuthConfig {
         self.allow_bearer_auth = true;
         self
     }
+
+    pub fn with_audit_sink(mut self, sink: AuditSink) -> Self {
+        self.audit_sink = Some(sink);
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -302,6 +327,7 @@ pub struct AuthenticatedUser {
     pub username: String,
     pub is_admin: bool,
     pub group_id: Option<i64>,
+    pub email: Option<String>,
 }
 
 #[derive(Clone)]
@@ -333,6 +359,7 @@ pub struct AuthState {
     bearer_cache: Arc<Mutex<HashMap<String, CachedBearer>>>,
     db: Option<Arc<Mutex<rusqlite::Connection>>>,
     session_crypto: Option<SessionCrypto>,
+    audit_sink: Option<AuditSink>,
     internal_mcp_key: Option<String>,
 }
 
@@ -348,6 +375,7 @@ struct Session {
     sub: String,
     username: String,
     is_admin: bool,
+    email: Option<String>,
     expires_at: Instant,
     expires_at_unix: i64,
     /// Refresh token from the token endpoint; never sent to the browser.
@@ -495,6 +523,7 @@ pub async fn build_state(
         bearer_cache: Arc::new(Mutex::new(HashMap::new())),
         db,
         session_crypto,
+        audit_sink: cfg.audit_sink,
         internal_mcp_key: env_opt("BFC_INTERNAL_MCP_KEY"),
     }
 }
@@ -511,6 +540,98 @@ pub fn configure_with_state(state: AuthState, protected: Router) -> Router {
     auth_routes.merge(guarded)
 }
 
+/// Guards `management` routes with admin-only auth and `authed_routes` with any-user auth,
+/// adding `Cache-Control: no-store` to responses (used by Big Search).
+pub fn configure_admin_and_authed(
+    state: AuthState,
+    management: Router,
+    authed_routes: Router,
+) -> Router {
+    let auth_routes = Router::new()
+        .route("/api/auth/session", get(session_info))
+        .route("/api/auth/login", get(login))
+        .route("/api/auth/callback", get(callback))
+        .route("/api/auth/logout", post(logout))
+        .with_state(state.clone());
+    let authed = authed_routes.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        require_auth,
+    ));
+    let admin = management.route_layer(middleware::from_fn_with_state(state, require_admin));
+    admin
+        .merge(authed)
+        .merge(auth_routes)
+        .layer(middleware::map_response(|mut res: Response| async move {
+            res.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            res
+        }))
+}
+
+async fn require_admin(
+    State(state): State<AuthState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if state.client.is_none() {
+        req.extensions_mut().insert(AuthenticatedUser {
+            sub: "local-dev".to_string(),
+            username: "Local Dev".to_string(),
+            is_admin: true,
+            group_id: None,
+            email: None,
+        });
+        return next.run(req).await;
+    }
+    match resolve_request_user(&state, req.method(), req.headers()).await {
+        Some(Ok(user)) if user.is_admin => {
+            req.extensions_mut().insert(user);
+            next.run(req).await
+        }
+        Some(Ok(_)) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Admin role required" })),
+        )
+            .into_response(),
+        Some(Err(status)) => status.into_response(),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Sign-in required" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn resolve_request_user(
+    state: &AuthState,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+) -> Option<Result<AuthenticatedUser, StatusCode>> {
+    if state.allow_internal_headers {
+        if let Some(u) = internal_mcp_user(state, headers) {
+            return Some(Ok(u));
+        }
+    }
+    if state.allow_bearer_auth {
+        if let Some(u) = bearer_user(state, headers).await {
+            return Some(Ok(u));
+        }
+    }
+    let s = authenticated_session(state, headers).await?;
+    if !valid_origin(&state.origin, method, headers) {
+        return Some(Err(StatusCode::FORBIDDEN));
+    }
+    Some(Ok(AuthenticatedUser {
+        sub: s.sub,
+        username: s.username,
+        is_admin: s.is_admin,
+        group_id: None,
+        email: s.email,
+    }))
+}
+
 pub async fn resolve_optional_user(
     state: &AuthState,
     headers: &HeaderMap,
@@ -521,6 +642,7 @@ pub async fn resolve_optional_user(
             username: "Local Dev".to_string(),
             is_admin: true,
             group_id: None,
+            email: None,
         });
     }
     if state.allow_internal_headers {
@@ -538,6 +660,7 @@ pub async fn resolve_optional_user(
         username: s.username,
         is_admin: s.is_admin,
         group_id: None,
+        email: s.email,
     })
 }
 
@@ -552,41 +675,22 @@ async fn require_auth(
             username: "Local Dev".to_string(),
             is_admin: true,
             group_id: None,
+            email: None,
         });
         return next.run(req).await;
     }
 
-    if state.allow_internal_headers {
-        if let Some(u) = internal_mcp_user(&state, req.headers()) {
+    match resolve_request_user(&state, req.method(), req.headers()).await {
+        Some(Ok(u)) => {
             req.extensions_mut().insert(u);
-            return next.run(req).await;
+            next.run(req).await
         }
-    }
-
-    if state.allow_bearer_auth {
-        if let Some(u) = bearer_user(&state, req.headers()).await {
-            req.extensions_mut().insert(u);
-            return next.run(req).await;
-        }
-    }
-
-    if let Some(s) = authenticated_session(&state, req.headers()).await {
-        if !valid_origin(&state.origin, req.method(), req.headers()) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        req.extensions_mut().insert(AuthenticatedUser {
-            sub: s.sub,
-            username: s.username,
-            is_admin: s.is_admin,
-            group_id: None,
-        });
-        next.run(req).await
-    } else {
-        (
+        Some(Err(status)) => status.into_response(),
+        None => (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Sign-in required" })),
         )
-            .into_response()
+            .into_response(),
     }
 }
 
@@ -680,8 +784,7 @@ async fn callback(
         let desc = q.error_description.as_deref().unwrap_or("");
         tracing::warn!(error = %err_code, description = %desc, "OIDC provider returned callback error");
         emit_auth_audit(
-            &state.http,
-            state.service_name,
+            &state,
             "",
             "unknown",
             "",
@@ -695,12 +798,12 @@ async fn callback(
         return Redirect::to("/?auth=failed").into_response();
     }
     let (Some(code), Some(q_state)) = (q.code, q.state) else {
-        emit_auth_audit(&state.http, state.service_name, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "Missing OIDC code or state", serde_json::json!({ "client_id": state.client_id }));
+        emit_auth_audit(&state, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "Missing OIDC code or state", serde_json::json!({ "client_id": state.client_id }));
         return Redirect::to("/?auth=failed").into_response();
     };
     let login_cookie_name = cookie_name(&state.login_cookie_base, state.secure_cookies);
     let Some(cookie_id) = read_cookie(&headers, &login_cookie_name) else {
-        emit_auth_audit(&state.http, state.service_name, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "Missing login cookie", serde_json::json!({ "client_id": state.client_id }));
+        emit_auth_audit(&state, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "Missing login cookie", serde_json::json!({ "client_id": state.client_id }));
         return Redirect::to("/?auth=failed").into_response();
     };
     let pending = {
@@ -709,7 +812,7 @@ async fn callback(
     };
     let Some(pending) = pending.filter(|p| p.expires_at > Instant::now() && p.csrf == q_state)
     else {
-        emit_auth_audit(&state.http, state.service_name, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "Invalid or expired login state", serde_json::json!({ "client_id": state.client_id }));
+        emit_auth_audit(&state, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "Invalid or expired login state", serde_json::json!({ "client_id": state.client_id }));
         return Redirect::to("/?auth=failed").into_response();
     };
 
@@ -719,22 +822,22 @@ async fn callback(
             .request_async(&state.http)
             .await,
         Err(_) => {
-            emit_auth_audit(&state.http, state.service_name, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "OIDC code exchange setup error", serde_json::json!({ "client_id": state.client_id }));
+            emit_auth_audit(&state, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "OIDC code exchange setup error", serde_json::json!({ "client_id": state.client_id }));
             return Redirect::to("/?auth=failed").into_response();
         }
     };
     let Ok(tokens) = token_res else {
-        emit_auth_audit(&state.http, state.service_name, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "OIDC token exchange error", serde_json::json!({ "client_id": state.client_id }));
+        emit_auth_audit(&state, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "OIDC token exchange error", serde_json::json!({ "client_id": state.client_id }));
         return Redirect::to("/?auth=failed").into_response();
     };
     // FLEET-SESSION: retain the refresh token memory-only for periodic revalidation.
     let refresh_token = tokens.refresh_token().map(|t| t.secret().clone());
     let Some(id_token) = tokens.id_token() else {
-        emit_auth_audit(&state.http, state.service_name, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "Missing ID token", serde_json::json!({ "client_id": state.client_id }));
+        emit_auth_audit(&state, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "Missing ID token", serde_json::json!({ "client_id": state.client_id }));
         return Redirect::to("/?auth=failed").into_response();
     };
     let Ok(claims) = id_token.claims(&client.id_token_verifier(), &pending.nonce) else {
-        emit_auth_audit(&state.http, state.service_name, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "ID token verification failed", serde_json::json!({ "client_id": state.client_id }));
+        emit_auth_audit(&state, "", "unknown", "", "auth.failed", "warning", "denied", &ip, "ID token verification failed", serde_json::json!({ "client_id": state.client_id }));
         return Redirect::to("/?auth=failed").into_response();
     };
 
@@ -752,6 +855,10 @@ async fn callback(
         .or_else(|| claims.preferred_username().map(|u| u.to_string()))
         .unwrap_or_else(|| sub.clone());
 
+    let email = claims
+        .email()
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty());
     let mut roles = extract_jwt_roles(&id_token.to_string(), &state.client_id);
     roles.extend(extract_jwt_roles(tokens.access_token().secret(), &state.client_id));
     let is_admin = roles.iter().any(|r| r.eq_ignore_ascii_case(&state.admin_role));
@@ -761,8 +868,7 @@ async fn callback(
     let ttl = state.session_ttl;
     let exp_unix = unix_now() + ttl.as_secs() as i64;
     emit_auth_audit(
-        &state.http,
-        state.service_name,
+        &state,
         &sub,
         &full_name,
         &sid_hash[..12],
@@ -793,6 +899,7 @@ async fn callback(
                 sub,
                 username: full_name,
                 is_admin,
+                email,
                 expires_at: now + ttl,
                 expires_at_unix: exp_unix,
                 refresh_token,
@@ -831,8 +938,7 @@ async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Response 
         delete_persisted_session(state.db.as_ref(), &sid_hash);
         if let Some(sess) = removed {
             emit_auth_audit(
-                &state.http,
-                state.service_name,
+                &state,
                 &sess.sub,
                 &sess.username,
                 &sid_hash[..12],
@@ -1212,6 +1318,12 @@ async fn bearer_user(state: &AuthState, headers: &HeaderMap) -> Option<Authentic
         })
         .unwrap_or(&sub)
         .to_string();
+    let email = info
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let roles = extract_jwt_roles(token, &state.client_id);
     let is_admin = roles.iter().any(|r| r.eq_ignore_ascii_case(&state.admin_role));
     let user = AuthenticatedUser {
@@ -1219,6 +1331,7 @@ async fn bearer_user(state: &AuthState, headers: &HeaderMap) -> Option<Authentic
         username,
         is_admin,
         group_id: None,
+        email,
     };
     {
         let mut cache = state.bearer_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1267,6 +1380,7 @@ fn internal_mcp_user(state: &AuthState, headers: &HeaderMap) -> Option<Authentic
         username,
         is_admin,
         group_id: None,
+        email: None,
     })
 }
 
@@ -1284,8 +1398,7 @@ fn audit_client_ip(headers: &HeaderMap) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn emit_auth_audit(
-    http: &reqwest::Client,
-    app: &'static str,
+    state: &AuthState,
     actor_id: &str,
     actor_name: &str,
     session_id: &str,
@@ -1296,6 +1409,21 @@ fn emit_auth_audit(
     summary: &str,
     metadata: serde_json::Value,
 ) {
+    if let Some(ref sink) = state.audit_sink {
+        sink(AuditEvent {
+            app: state.service_name,
+            actor_id: actor_id.to_string(),
+            actor_name: actor_name.to_string(),
+            session_id: session_id.to_string(),
+            action: action.to_string(),
+            severity: severity.to_string(),
+            status: status.to_string(),
+            ip: ip.to_string(),
+            summary: summary.to_string(),
+            metadata,
+        });
+        return;
+    }
     let key = std::env::var("BFC_INTERNAL_MCP_KEY").unwrap_or_default();
     if key.trim().is_empty() {
         return;
@@ -1307,7 +1435,7 @@ fn emit_auth_audit(
         .unwrap_or_else(|| "http://big-audit-backend:3017".to_string());
     let url = format!("{base}/api/ingest");
     let body = serde_json::json!({
-        "app": app,
+        "app": state.service_name,
         "actor_type": "user",
         "actor_id": actor_id,
         "actor_name": actor_name,
@@ -1322,7 +1450,7 @@ fn emit_auth_audit(
         "metadata": metadata,
     })
     .to_string();
-    let client = http.clone();
+    let client = state.http.clone();
     tokio::spawn(async move {
         let _ = client
             .post(url)
@@ -1333,6 +1461,106 @@ fn emit_auth_audit(
             .send()
             .await;
     });
+}
+
+pub mod testing {
+    use super::*;
+    use openidconnect::{
+        core::{CoreJwsSigningAlgorithm, CoreResponseType, CoreSubjectIdentifierType},
+        AuthUrl, EmptyAdditionalProviderMetadata, JsonWebKeySetUrl, ResponseTypes,
+    };
+
+    pub struct TestUser {
+        pub sub: &'static str,
+        pub is_admin: bool,
+        pub email: Option<&'static str>,
+    }
+
+    /// Auth state with sign-in enabled and one live session per user; the session cookie value is `sub`.
+    pub fn state_with_sessions(
+        env_prefix: &'static str,
+        service_name: &'static str,
+        origin: &str,
+        users: &[TestUser],
+    ) -> AuthState {
+        let meta = CoreProviderMetadata::new(
+            IssuerUrl::new("http://issuer.test".to_string()).unwrap(),
+            AuthUrl::new("http://issuer.test/auth".to_string()).unwrap(),
+            JsonWebKeySetUrl::new("http://issuer.test/jwks".to_string()).unwrap(),
+            vec![ResponseTypes::new(vec![CoreResponseType::Code])],
+            vec![CoreSubjectIdentifierType::Public],
+            vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+            EmptyAdditionalProviderMetadata {},
+        );
+        let client =
+            CoreClient::from_provider_metadata(meta, ClientId::new(service_name.to_string()), None);
+        let now = Instant::now();
+        let exp_unix = unix_now() + SESSION_TTL.as_secs() as i64;
+        let sessions = users
+            .iter()
+            .map(|u| {
+                (
+                    u.sub.to_string(),
+                    Session {
+                        sub: u.sub.to_string(),
+                        username: u.sub.to_string(),
+                        is_admin: u.is_admin,
+                        email: u.email.map(str::to_string),
+                        expires_at: now + SESSION_TTL,
+                        expires_at_unix: exp_unix,
+                        refresh_token: None,
+                        validated_at: now,
+                        refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+                    },
+                )
+            })
+            .collect();
+        AuthState {
+            client: Some(Arc::new(client)),
+            client_id: service_name.to_string(),
+            service_name,
+            login_cookie_base: format!("{env_prefix}_login"),
+            session_cookie_base: format!("{env_prefix}_session"),
+            http: reqwest::Client::new(),
+            origin: origin.to_string(),
+            account_url: None,
+            userinfo_url: None,
+            logout_url: "/".to_string(),
+            admin_role: "Admin".to_string(),
+            secure_cookies: false,
+            session_ttl: SESSION_TTL,
+            allow_internal_headers: true,
+            request_offline_access: false,
+            allow_bearer_auth: false,
+            logins: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(sessions)),
+            bearer_cache: Arc::new(Mutex::new(HashMap::new())),
+            db: None,
+            session_crypto: None,
+            audit_sink: None,
+            internal_mcp_key: None,
+        }
+    }
+
+    /// Sign-in enabled router with one live session per `(sub, is_admin)` pair.
+    pub fn guarded(
+        env_prefix: &'static str,
+        service_name: &'static str,
+        origin: &str,
+        protected: Router,
+        users: &[(&'static str, bool)],
+    ) -> Router {
+        let test_users: Vec<TestUser> = users
+            .iter()
+            .map(|&(sub, is_admin)| TestUser {
+                sub,
+                is_admin,
+                email: None,
+            })
+            .collect();
+        let state = state_with_sessions(env_prefix, service_name, origin, &test_users);
+        configure_with_state(state, protected)
+    }
 }
 
 #[cfg(test)]
@@ -1397,6 +1625,7 @@ mod tests {
             sub: sub.to_string(),
             username: "User".to_string(),
             is_admin: false,
+            email: None,
             expires_at: Instant::now() + SESSION_TTL,
             expires_at_unix: unix_now() + SESSION_TTL.as_secs() as i64,
             refresh_token: refresh_token.map(str::to_string),
@@ -1435,6 +1664,7 @@ mod tests {
             bearer_cache: Arc::new(Mutex::new(HashMap::new())),
             db: None,
             session_crypto: None,
+            audit_sink: None,
             internal_mcp_key: None,
         }
     }

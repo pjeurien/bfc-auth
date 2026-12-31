@@ -1,6 +1,6 @@
 [package]
 name = "bfc-auth"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Unified Keycloak OIDC, encrypted SQLite session persistence, CSRF Origin, internal MCP auth, and audit library for Big Office Rust backends."
