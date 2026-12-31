@@ -33,6 +33,7 @@ const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
 const PERSISTENT_SESSION_TTL_SECS: u64 = 30 * 24 * 3600; // 30 days
 /// How often a browser session's claims are revalidated with the IdP (FLEET-SESSION).
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(300);
+const BEARER_CACHE_TTL: Duration = Duration::from_secs(60);
 
 fn unix_now() -> i64 {
     SystemTime::now()
@@ -256,6 +257,9 @@ pub struct AuthConfig {
     /// Whether to request `offline_access` scope during OIDC login (default: false;
     /// can also be enabled via `<PREFIX>_OIDC_OFFLINE_ACCESS=true`).
     pub request_offline_access: bool,
+    /// Whether `Authorization: Bearer <token>` is validated via OIDC `/userinfo`
+    /// (for native desktop clients like Big Office Suite; default: false).
+    pub allow_bearer_auth: bool,
 }
 
 impl AuthConfig {
@@ -272,6 +276,7 @@ impl AuthConfig {
             default_origin,
             allow_internal_headers: true,
             request_offline_access: false,
+            allow_bearer_auth: false,
         }
     }
 
@@ -282,6 +287,11 @@ impl AuthConfig {
 
     pub fn with_offline_access(mut self) -> Self {
         self.request_offline_access = true;
+        self
+    }
+
+    pub fn with_bearer_auth(mut self) -> Self {
+        self.allow_bearer_auth = true;
         self
     }
 }
@@ -295,6 +305,12 @@ pub struct AuthenticatedUser {
 }
 
 #[derive(Clone)]
+struct CachedBearer {
+    user: AuthenticatedUser,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
 pub struct AuthState {
     client: Option<Arc<OidcClient>>,
     client_id: String,
@@ -304,14 +320,17 @@ pub struct AuthState {
     http: reqwest::Client,
     origin: String,
     account_url: Option<String>,
+    userinfo_url: Option<String>,
     logout_url: String,
     admin_role: String,
     secure_cookies: bool,
     session_ttl: Duration,
     allow_internal_headers: bool,
     request_offline_access: bool,
+    allow_bearer_auth: bool,
     logins: Arc<Mutex<HashMap<String, PendingLogin>>>,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
+    bearer_cache: Arc<Mutex<HashMap<String, CachedBearer>>>,
     db: Option<Arc<Mutex<rusqlite::Connection>>>,
     session_crypto: Option<SessionCrypto>,
     internal_mcp_key: Option<String>,
@@ -360,7 +379,8 @@ struct CallbackQuery {
 }
 
 pub async fn configure(protected: Router, cfg: AuthConfig) -> Router {
-    configure_inner(protected, cfg, None).await
+    let state = build_state(cfg, None).await;
+    configure_with_state(state, protected)
 }
 
 pub async fn configure_with_db(
@@ -368,14 +388,14 @@ pub async fn configure_with_db(
     cfg: AuthConfig,
     db: Arc<Mutex<rusqlite::Connection>>,
 ) -> Router {
-    configure_inner(protected, cfg, Some(db)).await
+    let state = build_state(cfg, Some(db)).await;
+    configure_with_state(state, protected)
 }
 
-async fn configure_inner(
-    protected: Router,
+pub async fn build_state(
     cfg: AuthConfig,
     db: Option<Arc<Mutex<rusqlite::Connection>>>,
-) -> Router {
+) -> AuthState {
     let prefix = cfg.env_prefix;
     let issuer = env_opt(&format!("{prefix}_OIDC_ISSUER"));
     let client_id = env_opt(&format!("{prefix}_OIDC_CLIENT_ID"));
@@ -393,7 +413,7 @@ async fn configure_inner(
         .build()
         .expect("Failed to build OIDC HTTP client");
 
-    let (client, client_id_str, account_url, logout_url) = match (issuer, client_id) {
+    let (client, client_id_str, account_url, userinfo_url, logout_url) = match (issuer, client_id) {
         (Some(iss), Some(cid)) => {
             let issuer_url =
                 IssuerUrl::new(iss.clone()).unwrap_or_else(|e| panic!("Invalid {prefix}_OIDC_ISSUER: {e}"));
@@ -410,13 +430,14 @@ async fn configure_inner(
             c = c.set_redirect_uri(redirect);
             let iss_trimmed = iss.trim_end_matches('/');
             let acct = format!("{iss_trimmed}/account");
+            let userinfo = format!("{iss_trimmed}/protocol/openid-connect/userinfo");
             let mut lo = url::Url::parse(&format!("{iss_trimmed}/protocol/openid-connect/logout"))
                 .expect("Invalid logout URL");
             lo.query_pairs_mut()
                 .append_pair("client_id", &cid)
                 .append_pair("post_logout_redirect_uri", &format!("{origin}/"));
             tracing::info!(issuer = %iss, origin = %origin, app = cfg.display_name, "Keycloak OIDC enabled");
-            (Some(Arc::new(c)), cid, Some(acct), lo.to_string())
+            (Some(Arc::new(c)), cid, Some(acct), Some(userinfo), lo.to_string())
         }
         _ => {
             if !auth_disabled_for_dev(prefix) {
@@ -428,7 +449,7 @@ async fn configure_inner(
             tracing::warn!(
                 "{prefix}_ALLOW_NO_AUTH is set: sign-in is DISABLED, everyone is 'local-dev' admin"
             );
-            (None, String::new(), None, "/".to_string())
+            (None, String::new(), None, None, "/".to_string())
         }
     };
 
@@ -452,7 +473,7 @@ async fn configure_inner(
             .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
     let restored = restore_sessions(db.as_ref(), session_crypto.as_ref());
 
-    let state = AuthState {
+    AuthState {
         client,
         client_id: client_id_str,
         service_name: cfg.service_name,
@@ -462,18 +483,23 @@ async fn configure_inner(
         secure_cookies: origin.starts_with("https://"),
         origin,
         account_url,
+        userinfo_url,
         logout_url,
         admin_role,
         session_ttl: Duration::from_secs(session_ttl_secs),
         allow_internal_headers: cfg.allow_internal_headers,
         request_offline_access,
+        allow_bearer_auth: cfg.allow_bearer_auth,
         logins: Arc::new(Mutex::new(HashMap::new())),
         sessions: Arc::new(Mutex::new(restored)),
+        bearer_cache: Arc::new(Mutex::new(HashMap::new())),
         db,
         session_crypto,
         internal_mcp_key: env_opt("BFC_INTERNAL_MCP_KEY"),
-    };
+    }
+}
 
+pub fn configure_with_state(state: AuthState, protected: Router) -> Router {
     let auth_routes = Router::new()
         .route("/api/auth/session", get(session_info))
         .route("/api/auth/login", get(login))
@@ -483,6 +509,36 @@ async fn configure_inner(
 
     let guarded = protected.layer(middleware::from_fn_with_state(state, require_auth));
     auth_routes.merge(guarded)
+}
+
+pub async fn resolve_optional_user(
+    state: &AuthState,
+    headers: &HeaderMap,
+) -> Option<AuthenticatedUser> {
+    if state.client.is_none() {
+        return Some(AuthenticatedUser {
+            sub: "local-dev".to_string(),
+            username: "Local Dev".to_string(),
+            is_admin: true,
+            group_id: None,
+        });
+    }
+    if state.allow_internal_headers {
+        if let Some(u) = internal_mcp_user(state, headers) {
+            return Some(u);
+        }
+    }
+    if state.allow_bearer_auth {
+        if let Some(u) = bearer_user(state, headers).await {
+            return Some(u);
+        }
+    }
+    authenticated_session(state, headers).await.map(|s| AuthenticatedUser {
+        sub: s.sub,
+        username: s.username,
+        is_admin: s.is_admin,
+        group_id: None,
+    })
 }
 
 async fn require_auth(
@@ -502,6 +558,13 @@ async fn require_auth(
 
     if state.allow_internal_headers {
         if let Some(u) = internal_mcp_user(&state, req.headers()) {
+            req.extensions_mut().insert(u);
+            return next.run(req).await;
+        }
+    }
+
+    if state.allow_bearer_auth {
+        if let Some(u) = bearer_user(&state, req.headers()).await {
             req.extensions_mut().insert(u);
             return next.run(req).await;
         }
@@ -535,6 +598,16 @@ async fn session_info(State(state): State<AuthState>, headers: HeaderMap) -> Jso
             is_admin: true,
             account_url: None,
         });
+    }
+    if state.allow_bearer_auth {
+        if let Some(u) = bearer_user(&state, &headers).await {
+            return Json(SessionInfo {
+                enabled: true,
+                username: Some(u.username),
+                is_admin: u.is_admin,
+                account_url: state.account_url.clone(),
+            });
+        }
     }
     let s = authenticated_session(&state, &headers).await;
     Json(SessionInfo {
@@ -1093,6 +1166,73 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    let tok = trimmed[7..].trim();
+    if tok.is_empty() { None } else { Some(tok) }
+}
+
+async fn bearer_user(state: &AuthState, headers: &HeaderMap) -> Option<AuthenticatedUser> {
+    let userinfo_url = state.userinfo_url.as_deref()?;
+    let token = extract_bearer_token(headers)?;
+    let key = hash_session_id(token);
+    let now = Instant::now();
+    {
+        let mut cache = state.bearer_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, v| v.expires_at > now);
+        if let Some(hit) = cache.get(&key) {
+            return Some(hit.user.clone());
+        }
+    }
+
+    let res = state.http.get(userinfo_url).bearer_auth(token).send().await.ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let body = res.bytes().await.ok()?;
+    let info: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let sub = info.get("sub")?.as_str()?.trim().to_string();
+    if sub.is_empty() {
+        return None;
+    }
+    let username = info
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            info.get("preferred_username")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(&sub)
+        .to_string();
+    let roles = extract_jwt_roles(token, &state.client_id);
+    let is_admin = roles.iter().any(|r| r.eq_ignore_ascii_case(&state.admin_role));
+    let user = AuthenticatedUser {
+        sub,
+        username,
+        is_admin,
+        group_id: None,
+    };
+    {
+        let mut cache = state.bearer_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            key,
+            CachedBearer {
+                user: user.clone(),
+                expires_at: Instant::now() + BEARER_CACHE_TTL,
+            },
+        );
+    }
+    Some(user)
+}
+
 fn internal_mcp_user(state: &AuthState, headers: &HeaderMap) -> Option<AuthenticatedUser> {
     let expected = state.internal_mcp_key.as_deref()?;
     if expected.is_empty() {
@@ -1282,14 +1422,17 @@ mod tests {
                 .expect("failed to build test HTTP client"),
             origin: "http://localhost:5180".to_string(),
             account_url: None,
+            userinfo_url: None,
             logout_url: "/".to_string(),
             admin_role: "Admin".to_string(),
             secure_cookies: false,
             session_ttl: SESSION_TTL,
             allow_internal_headers: true,
             request_offline_access: false,
+            allow_bearer_auth: false,
             logins: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(sessions)),
+            bearer_cache: Arc::new(Mutex::new(HashMap::new())),
             db: None,
             session_crypto: None,
             internal_mcp_key: None,
