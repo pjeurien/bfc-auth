@@ -195,6 +195,7 @@ struct Session {
 #[derive(Serialize)]
 struct SessionInfo {
     enabled: bool,
+    sub: Option<String>,
     username: Option<String>,
     is_admin: bool,
     is_client: bool,
@@ -476,6 +477,7 @@ async fn session_info(State(state): State<AuthState>, headers: HeaderMap) -> Jso
     if state.client.is_none() {
         return Json(SessionInfo {
             enabled: false,
+            sub: Some("local-dev".to_string()),
             username: Some("Local Dev".to_string()),
             is_admin: true,
             is_client: false,
@@ -486,6 +488,7 @@ async fn session_info(State(state): State<AuthState>, headers: HeaderMap) -> Jso
         if let Some(u) = bearer_user(&state, &headers).await {
             return Json(SessionInfo {
                 enabled: true,
+                sub: Some(u.sub),
                 username: Some(u.username),
                 is_admin: u.is_admin,
                 is_client: u.is_client,
@@ -496,6 +499,7 @@ async fn session_info(State(state): State<AuthState>, headers: HeaderMap) -> Jso
     let s = authenticated_session(&state, &headers).await;
     Json(SessionInfo {
         enabled: true,
+        sub: s.as_ref().map(|x| x.sub.clone()),
         username: s.as_ref().map(|x| x.username.clone()),
         is_admin: s.as_ref().is_some_and(|x| x.is_admin),
         is_client: s.as_ref().is_some_and(|x| x.is_client),
@@ -1921,5 +1925,6 @@ mod tests {
         headers.insert("cookie", HeaderValue::from_static("APP_session=c1"));
         let Json(info) = session_info(State(state), headers).await;
         assert!(info.is_client);
+        assert_eq!(info.sub.as_deref(), Some("c1"));
     }
 }
