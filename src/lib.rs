@@ -777,17 +777,22 @@ struct FreshClaims {
 /// pattern. Returns None (fail closed) on any parse, claim, or subject failure.
 fn validate_refreshed_claims(
     access_token: &str,
+    id_token: Option<&str>,
     client_id: &str,
     admin_role: &str,
     session_sub: &str,
 ) -> Option<FreshClaims> {
     let claims = decode_jwt_payload(access_token)?;
-    let fresh_sub = claims
-        .get("sub")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    if fresh_sub != session_sub {
+    // Keycloak only puts `sub` in the access token when the client has its `basic` scope,
+    // so the ID token counts too. Every subject present must be the signed-in one.
+    let id_claims = id_token.and_then(decode_jwt_payload);
+    let subjects: Vec<&str> = [Some(&claims), id_claims.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.get("sub").and_then(|v| v.as_str()).map(str::trim))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if subjects.is_empty() || subjects.iter().any(|s| *s != session_sub) {
         return None;
     }
     let username = claims
@@ -884,15 +889,19 @@ async fn revalidate_session(state: &AuthState, sid: &str) -> Option<Session> {
     };
     let Ok(tokens) = token_res else {
         // Refresh failed (revoked, expired, or network error): fail closed.
+        tracing::warn!("session revalidation: the provider refused the refresh");
         return None;
     };
     let access_token = tokens.access_token().secret().clone();
+    let id_token = tokens.id_token().map(|t| t.to_string());
     let Some(fresh) = validate_refreshed_claims(
         &access_token,
+        id_token.as_deref(),
         &state.client_id,
         &state.admin_role,
         &current.sub,
     ) else {
+        tracing::warn!("session revalidation: the refreshed tokens do not match this user");
         return None;
     };
     let rotated = tokens.refresh_token().map(|t| t.secret().clone());
@@ -1444,7 +1453,7 @@ mod tests {
             "realm_access": { "roles": ["Admin", "user"] }
         }));
         let fresh =
-            validate_refreshed_claims(&jwt, "big-notes", "Admin", "user-1").expect("valid claims");
+            validate_refreshed_claims(&jwt, None, "big-notes", "Admin", "user-1").expect("valid claims");
         assert_eq!(fresh.username, "Alice Admin");
         assert!(fresh.is_admin);
     }
@@ -1457,7 +1466,7 @@ mod tests {
             "realm_access": { "roles": ["user"] }
         }));
         let fresh =
-            validate_refreshed_claims(&jwt, "big-notes", "Admin", "user-2").expect("valid claims");
+            validate_refreshed_claims(&jwt, None, "big-notes", "Admin", "user-2").expect("valid claims");
         assert_eq!(fresh.username, "bob");
         assert!(!fresh.is_admin);
     }
@@ -1465,19 +1474,38 @@ mod tests {
     #[test]
     fn refreshed_claims_fail_closed_on_subject_mismatch() {
         let jwt = craft_jwt(serde_json::json!({ "sub": "attacker", "name": "Mallory" }));
-        assert!(validate_refreshed_claims(&jwt, "big-notes", "Admin", "user-1").is_none());
+        assert!(validate_refreshed_claims(&jwt, None, "big-notes", "Admin", "user-1").is_none());
     }
 
     #[test]
     fn refreshed_claims_fail_closed_on_garbage_or_missing_sub() {
-        assert!(validate_refreshed_claims("not-a-jwt", "big-notes", "Admin", "user-1").is_none());
+        assert!(validate_refreshed_claims("not-a-jwt", None, "big-notes", "Admin", "user-1").is_none());
         assert!(
-            validate_refreshed_claims("hdr.!!!.sig", "big-notes", "Admin", "user-1").is_none()
+            validate_refreshed_claims("hdr.!!!.sig", None, "big-notes", "Admin", "user-1").is_none()
         );
         let no_sub = craft_jwt(serde_json::json!({ "name": "No Sub" }));
-        assert!(validate_refreshed_claims(&no_sub, "big-notes", "Admin", "user-1").is_none());
+        assert!(validate_refreshed_claims(&no_sub, None, "big-notes", "Admin", "user-1").is_none());
         let blank_sub = craft_jwt(serde_json::json!({ "sub": "   " }));
-        assert!(validate_refreshed_claims(&blank_sub, "big-notes", "Admin", "user-1").is_none());
+        assert!(validate_refreshed_claims(&blank_sub, None, "big-notes", "Admin", "user-1").is_none());
+    }
+
+    #[test]
+    fn refreshed_claims_take_the_subject_from_the_id_token() {
+        // Some providers leave `sub` out of the access token; the ID token always has it.
+        let access = craft_jwt(serde_json::json!({ "name": "Alice" }));
+        let id = craft_jwt(serde_json::json!({ "sub": "user-1" }));
+        let fresh = validate_refreshed_claims(&access, Some(&id), "big-notes", "Admin", "user-1")
+            .expect("ID token subject accepted");
+        assert_eq!(fresh.username, "Alice");
+        assert!(validate_refreshed_claims(&access, Some(&id), "big-notes", "Admin", "user-2").is_none());
+    }
+
+    #[test]
+    fn refreshed_claims_reject_any_token_with_another_subject() {
+        let access = craft_jwt(serde_json::json!({ "sub": "user-1" }));
+        let other = craft_jwt(serde_json::json!({ "sub": "user-2" }));
+        assert!(validate_refreshed_claims(&access, Some(&other), "big-notes", "Admin", "user-1").is_none());
+        assert!(validate_refreshed_claims(&other, Some(&access), "big-notes", "Admin", "user-1").is_none());
     }
 
     #[test]
