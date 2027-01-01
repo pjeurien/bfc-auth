@@ -29,3 +29,7 @@ Every app behaves the same; there are no per-app session settings.
 ```bash
 python scripts/audit-auth.py
 ```
+
+## Who may sign in
+
+Only accounts with the realm role `user` or the admin role. An app that calls `admitting_clients()` also lets in accounts with the role `clients`; they arrive with `is_client = true`, their email only when Keycloak marks it verified, and the app must limit what they can do.

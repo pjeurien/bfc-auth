@@ -77,6 +77,8 @@ pub struct AuthConfig {
     /// Whether `Authorization: Bearer <token>` is validated via OIDC `/userinfo`
     /// (for native desktop clients like Big Office Suite; default: false).
     pub allow_bearer_auth: bool,
+    /// Whether accounts that only have the `clients` realm role may sign in (default: false).
+    pub admit_clients: bool,
     /// Optional local audit sink (used by `big-audit` to record events directly in its own DB).
     pub audit_sink: Option<AuditSink>,
 }
@@ -95,6 +97,7 @@ impl AuthConfig {
             default_origin,
             allow_internal_headers: true,
             allow_bearer_auth: false,
+            admit_clients: false,
             audit_sink: None,
         }
     }
@@ -106,6 +109,12 @@ impl AuthConfig {
 
     pub fn with_bearer_auth(mut self) -> Self {
         self.allow_bearer_auth = true;
+        self
+    }
+
+    /// Lets client accounts in; the app must then limit what `is_client` users can do.
+    pub fn admitting_clients(mut self) -> Self {
+        self.admit_clients = true;
         self
     }
 
@@ -121,7 +130,10 @@ pub struct AuthenticatedUser {
     pub username: String,
     pub is_admin: bool,
     pub group_id: Option<i64>,
+    /// For a client account: only set when Keycloak marks the address as verified.
     pub email: Option<String>,
+    /// An outside client: has `clients`, neither `user` nor the admin role.
+    pub is_client: bool,
 }
 
 #[derive(Clone)]
@@ -132,6 +144,8 @@ struct CachedBearer {
 
 #[derive(Clone)]
 pub struct AuthState {
+    admits_clients: bool,
+    display_name: &'static str,
     client: Option<Arc<OidcClient>>,
     client_id: String,
     service_name: &'static str,
@@ -165,6 +179,7 @@ struct Session {
     sub: String,
     username: String,
     is_admin: bool,
+    is_client: bool,
     email: Option<String>,
     expires_at: Instant,
     /// Sent back to Keycloak on sign-out so it does not ask for confirmation.
@@ -182,6 +197,7 @@ struct SessionInfo {
     enabled: bool,
     username: Option<String>,
     is_admin: bool,
+    is_client: bool,
     account_url: Option<String>,
 }
 
@@ -261,6 +277,8 @@ pub async fn build_state(cfg: AuthConfig) -> AuthState {
     };
 
     AuthState {
+        admits_clients: cfg.admit_clients,
+        display_name: cfg.display_name,
         client,
         client_id: client_id_str,
         service_name: cfg.service_name,
@@ -337,6 +355,7 @@ async fn require_admin(
             is_admin: true,
             group_id: None,
             email: None,
+            is_client: false,
         });
         return next.run(req).await;
     }
@@ -384,6 +403,7 @@ async fn resolve_request_user(
         is_admin: s.is_admin,
         group_id: None,
         email: s.email,
+        is_client: s.is_client,
     }))
 }
 
@@ -398,6 +418,7 @@ pub async fn resolve_optional_user(
             is_admin: true,
             group_id: None,
             email: None,
+            is_client: false,
         });
     }
     if state.allow_internal_headers {
@@ -416,6 +437,7 @@ pub async fn resolve_optional_user(
         is_admin: s.is_admin,
         group_id: None,
         email: s.email,
+        is_client: s.is_client,
     })
 }
 
@@ -431,6 +453,7 @@ async fn require_auth(
             is_admin: true,
             group_id: None,
             email: None,
+            is_client: false,
         });
         return next.run(req).await;
     }
@@ -455,6 +478,7 @@ async fn session_info(State(state): State<AuthState>, headers: HeaderMap) -> Jso
             enabled: false,
             username: Some("Local Dev".to_string()),
             is_admin: true,
+            is_client: false,
             account_url: None,
         });
     }
@@ -464,6 +488,7 @@ async fn session_info(State(state): State<AuthState>, headers: HeaderMap) -> Jso
                 enabled: true,
                 username: Some(u.username),
                 is_admin: u.is_admin,
+                is_client: u.is_client,
                 account_url: state.account_url.clone(),
             });
         }
@@ -473,6 +498,7 @@ async fn session_info(State(state): State<AuthState>, headers: HeaderMap) -> Jso
         enabled: true,
         username: s.as_ref().map(|x| x.username.clone()),
         is_admin: s.as_ref().is_some_and(|x| x.is_admin),
+        is_client: s.as_ref().is_some_and(|x| x.is_client),
         account_url: state.account_url.clone(),
     })
 }
@@ -606,13 +632,20 @@ async fn callback(
         .or_else(|| claims.preferred_username().map(|u| u.to_string()))
         .unwrap_or_else(|| sub.clone());
 
-    let email = claims
-        .email()
-        .map(|e| e.trim().to_string())
-        .filter(|e| !e.is_empty());
+    let mut realm = realm_roles(&id_token.to_string());
+    realm.extend(realm_roles(tokens.access_token().secret()));
     let mut roles = extract_jwt_roles(&id_token.to_string(), &state.client_id);
     roles.extend(extract_jwt_roles(tokens.access_token().secret(), &state.client_id));
     let is_admin = roles.iter().any(|r| r.eq_ignore_ascii_case(&state.admin_role));
+    let Some(is_client) = admission(is_admin, &realm, state.admits_clients) else {
+        emit_auth_audit(&state, &sub, &full_name, "", "auth.denied", "warning", "denied", &ip, "Account has no role for this app", serde_json::json!({ "client_id": state.client_id }));
+        return no_access(&state, &id_token.to_string());
+    };
+    let email = claims
+        .email()
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty())
+        .filter(|_| !is_client || claims.email_verified() == Some(true));
 
     let sid = random_token();
     let sid_hash = hash_session_id(&sid);
@@ -638,6 +671,7 @@ async fn callback(
                 sub,
                 username: full_name,
                 is_admin,
+                is_client,
                 email,
                 expires_at: now + SESSION_TTL,
                 id_token: Some(id_token.to_string()),
@@ -700,6 +734,39 @@ async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Response 
         res.headers_mut().append(SET_COOKIE, hv);
     }
     res
+}
+
+/// Who may sign in: staff (`user` or admin), and `clients` where the app admits them.
+/// Returns whether the account is a client one, or `None` to refuse it.
+fn admission(is_admin: bool, realm_roles: &HashSet<String>, admits_clients: bool) -> Option<bool> {
+    let has = |name: &str| realm_roles.iter().any(|r| r.eq_ignore_ascii_case(name));
+    if is_admin || has("user") {
+        Some(false)
+    } else if admits_clients && has("clients") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn realm_roles(jwt: &str) -> HashSet<String> {
+    let claims = decode_jwt_payload(jwt).unwrap_or_default();
+    let roles = claims.get("realm_access").and_then(|r| r.get("roles")).and_then(|r| r.as_array());
+    roles.into_iter().flatten().filter_map(|v| v.as_str()).map(str::to_string).collect()
+}
+
+fn no_access(state: &AuthState, id_token: &str) -> Response {
+    let mut sign_out = state.logout_url.clone();
+    if id_token.len() <= MAX_ID_TOKEN_HINT {
+        sign_out = format!("{sign_out}&id_token_hint={id_token}");
+    }
+    let sign_out = sign_out.replace('&', "&amp;").replace('"', "&quot;");
+    let page = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>No access</title>\
+         <p>This account has no access to {}.</p><p><a href=\"{sign_out}\">Sign out</a></p>",
+        state.display_name
+    );
+    (StatusCode::FORBIDDEN, axum::response::Html(page)).into_response()
 }
 
 pub fn valid_origin(expected_origin: &str, method: &axum::http::Method, headers: &HeaderMap) -> bool {
@@ -770,6 +837,7 @@ fn decode_jwt_payload(jwt: &str) -> Option<serde_json::Value> {
 struct FreshClaims {
     username: String,
     is_admin: bool,
+    is_client: bool,
 }
 
 /// Validates a fresh access token from a refresh grant against the stored
@@ -781,6 +849,7 @@ fn validate_refreshed_claims(
     client_id: &str,
     admin_role: &str,
     session_sub: &str,
+    admits_clients: bool,
 ) -> Option<FreshClaims> {
     let claims = decode_jwt_payload(access_token)?;
     // Keycloak only puts `sub` in the access token when the client has its `basic` scope,
@@ -819,9 +888,15 @@ fn validate_refreshed_claims(
                 .map(str::to_string)
         })
         .unwrap_or_else(|| session_sub.to_string());
-    let roles = extract_jwt_roles(access_token, client_id);
+    let mut roles = extract_jwt_roles(access_token, client_id);
+    let mut realm = realm_roles(access_token);
+    if let Some(id) = id_token {
+        roles.extend(extract_jwt_roles(id, client_id));
+        realm.extend(realm_roles(id));
+    }
     let is_admin = roles.iter().any(|r| r.eq_ignore_ascii_case(admin_role));
-    Some(FreshClaims { username, is_admin })
+    let is_client = admission(is_admin, &realm, admits_clients)?;
+    Some(FreshClaims { username, is_admin, is_client })
 }
 
 /// Applies revalidated claims and a possibly rotated refresh token to the
@@ -834,6 +909,7 @@ fn apply_refresh_outcome(
 ) {
     session.username = fresh.username;
     session.is_admin = fresh.is_admin;
+    session.is_client = fresh.is_client;
     session.validated_at = Instant::now();
     if let Some(rt) = rotated_refresh_token {
         session.refresh_token = Some(rt);
@@ -900,10 +976,15 @@ async fn revalidate_session(state: &AuthState, sid: &str) -> Option<Session> {
         &state.client_id,
         &state.admin_role,
         &current.sub,
+        state.admits_clients,
     ) else {
         tracing::warn!("session revalidation: the refreshed tokens do not match this user");
         return None;
     };
+    // Turning into a client account needs a new sign-in, which applies the client rules.
+    if fresh.is_client && !current.is_client {
+        return None;
+    }
     let rotated = tokens.refresh_token().map(|t| t.secret().clone());
     let updated = {
         let mut map = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1060,20 +1141,23 @@ async fn bearer_user(state: &AuthState, headers: &HeaderMap) -> Option<Authentic
         })
         .unwrap_or(&sub)
         .to_string();
+    let roles = extract_jwt_roles(token, &state.client_id);
+    let is_admin = roles.iter().any(|r| r.eq_ignore_ascii_case(&state.admin_role));
+    let is_client = admission(is_admin, &realm_roles(token), state.admits_clients)?;
+    let verified = info.get("email_verified").and_then(|v| v.as_bool()) == Some(true);
     let email = info
         .get("email")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && (!is_client || verified))
         .map(str::to_string);
-    let roles = extract_jwt_roles(token, &state.client_id);
-    let is_admin = roles.iter().any(|r| r.eq_ignore_ascii_case(&state.admin_role));
     let user = AuthenticatedUser {
         sub,
         username,
         is_admin,
         group_id: None,
         email,
+        is_client,
     };
     {
         let mut cache = state.bearer_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1123,6 +1207,7 @@ fn internal_mcp_user(state: &AuthState, headers: &HeaderMap) -> Option<Authentic
         is_admin,
         group_id: None,
         email: None,
+        is_client: false,
     })
 }
 
@@ -1246,6 +1331,7 @@ pub mod testing {
                         sub: u.sub.to_string(),
                         username: u.sub.to_string(),
                         is_admin: u.is_admin,
+                        is_client: false,
                         email: u.email.map(str::to_string),
                         expires_at: now + SESSION_TTL,
                         id_token: None,
@@ -1257,6 +1343,8 @@ pub mod testing {
             })
             .collect();
         AuthState {
+            admits_clients: false,
+            display_name: "Test App",
             client: Some(Arc::new(client)),
             client_id: service_name.to_string(),
             service_name,
@@ -1277,6 +1365,22 @@ pub mod testing {
             audit_sink: None,
             internal_mcp_key: None,
         }
+    }
+
+    /// As [`state_with_sessions`], with the named users signed in as client accounts.
+    pub fn state_with_client_sessions(
+        env_prefix: &'static str,
+        service_name: &'static str,
+        origin: &str,
+        users: &[TestUser],
+        clients: &[&str],
+    ) -> AuthState {
+        let mut state = state_with_sessions(env_prefix, service_name, origin, users);
+        state.admits_clients = true;
+        for (sid, session) in state.sessions.lock().unwrap().iter_mut() {
+            session.is_client = clients.contains(&sid.as_str());
+        }
+        state
     }
 
     /// Sign-in enabled router with one live session per `(sub, is_admin)` pair.
@@ -1359,6 +1463,7 @@ mod tests {
 
     fn make_session(sub: &str, refresh_token: Option<&str>, validated_at: Instant) -> Session {
         Session {
+            is_client: false,
             sub: sub.to_string(),
             username: "User".to_string(),
             is_admin: false,
@@ -1378,6 +1483,8 @@ mod tests {
 
     fn test_auth_state(sessions: HashMap<String, Session>) -> AuthState {
         AuthState {
+            admits_clients: false,
+            display_name: "Test App",
             client: None,
             client_id: "big-notes".to_string(),
             service_name: "big-notes",
@@ -1453,7 +1560,7 @@ mod tests {
             "realm_access": { "roles": ["Admin", "user"] }
         }));
         let fresh =
-            validate_refreshed_claims(&jwt, None, "big-notes", "Admin", "user-1").expect("valid claims");
+            validate_refreshed_claims(&jwt, None, "big-notes", "Admin", "user-1", false).expect("valid claims");
         assert_eq!(fresh.username, "Alice Admin");
         assert!(fresh.is_admin);
     }
@@ -1466,7 +1573,7 @@ mod tests {
             "realm_access": { "roles": ["user"] }
         }));
         let fresh =
-            validate_refreshed_claims(&jwt, None, "big-notes", "Admin", "user-2").expect("valid claims");
+            validate_refreshed_claims(&jwt, None, "big-notes", "Admin", "user-2", false).expect("valid claims");
         assert_eq!(fresh.username, "bob");
         assert!(!fresh.is_admin);
     }
@@ -1474,38 +1581,38 @@ mod tests {
     #[test]
     fn refreshed_claims_fail_closed_on_subject_mismatch() {
         let jwt = craft_jwt(serde_json::json!({ "sub": "attacker", "name": "Mallory" }));
-        assert!(validate_refreshed_claims(&jwt, None, "big-notes", "Admin", "user-1").is_none());
+        assert!(validate_refreshed_claims(&jwt, None, "big-notes", "Admin", "user-1", false).is_none());
     }
 
     #[test]
     fn refreshed_claims_fail_closed_on_garbage_or_missing_sub() {
-        assert!(validate_refreshed_claims("not-a-jwt", None, "big-notes", "Admin", "user-1").is_none());
+        assert!(validate_refreshed_claims("not-a-jwt", None, "big-notes", "Admin", "user-1", false).is_none());
         assert!(
-            validate_refreshed_claims("hdr.!!!.sig", None, "big-notes", "Admin", "user-1").is_none()
+            validate_refreshed_claims("hdr.!!!.sig", None, "big-notes", "Admin", "user-1", false).is_none()
         );
         let no_sub = craft_jwt(serde_json::json!({ "name": "No Sub" }));
-        assert!(validate_refreshed_claims(&no_sub, None, "big-notes", "Admin", "user-1").is_none());
+        assert!(validate_refreshed_claims(&no_sub, None, "big-notes", "Admin", "user-1", false).is_none());
         let blank_sub = craft_jwt(serde_json::json!({ "sub": "   " }));
-        assert!(validate_refreshed_claims(&blank_sub, None, "big-notes", "Admin", "user-1").is_none());
+        assert!(validate_refreshed_claims(&blank_sub, None, "big-notes", "Admin", "user-1", false).is_none());
     }
 
     #[test]
     fn refreshed_claims_take_the_subject_from_the_id_token() {
         // Some providers leave `sub` out of the access token; the ID token always has it.
-        let access = craft_jwt(serde_json::json!({ "name": "Alice" }));
+        let access = craft_jwt(serde_json::json!({ "name": "Alice", "realm_access": { "roles": ["user"] } }));
         let id = craft_jwt(serde_json::json!({ "sub": "user-1" }));
-        let fresh = validate_refreshed_claims(&access, Some(&id), "big-notes", "Admin", "user-1")
+        let fresh = validate_refreshed_claims(&access, Some(&id), "big-notes", "Admin", "user-1", false)
             .expect("ID token subject accepted");
         assert_eq!(fresh.username, "Alice");
-        assert!(validate_refreshed_claims(&access, Some(&id), "big-notes", "Admin", "user-2").is_none());
+        assert!(validate_refreshed_claims(&access, Some(&id), "big-notes", "Admin", "user-2", false).is_none());
     }
 
     #[test]
     fn refreshed_claims_reject_any_token_with_another_subject() {
         let access = craft_jwt(serde_json::json!({ "sub": "user-1" }));
         let other = craft_jwt(serde_json::json!({ "sub": "user-2" }));
-        assert!(validate_refreshed_claims(&access, Some(&other), "big-notes", "Admin", "user-1").is_none());
-        assert!(validate_refreshed_claims(&other, Some(&access), "big-notes", "Admin", "user-1").is_none());
+        assert!(validate_refreshed_claims(&access, Some(&other), "big-notes", "Admin", "user-1", false).is_none());
+        assert!(validate_refreshed_claims(&other, Some(&access), "big-notes", "Admin", "user-1", false).is_none());
     }
 
     #[test]
@@ -1542,6 +1649,7 @@ mod tests {
         let fresh = FreshClaims {
             username: "New Name".to_string(),
             is_admin: true,
+            is_client: false,
         };
         apply_refresh_outcome(&mut s, fresh, None);
         assert_eq!(s.refresh_token.as_deref(), Some("old-rt"));
@@ -1552,6 +1660,7 @@ mod tests {
         let fresh2 = FreshClaims {
             username: "New Name".to_string(),
             is_admin: true,
+            is_client: false,
         };
         apply_refresh_outcome(&mut s, fresh2, Some("new-rt".to_string()));
         assert_eq!(s.refresh_token.as_deref(), Some("new-rt"));
@@ -1740,5 +1849,77 @@ mod tests {
         let state = signed_in_state(Some("a".repeat(4000)));
         let to = location_of(state, Method::POST, "/api/auth/logout", Some("u1")).await;
         assert!(!to.contains("id_token_hint"), "{}", to.len());
+    }
+
+    fn roles(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn admission_by_role() {
+        assert_eq!(admission(true, &roles(&[]), false), Some(false));
+        assert_eq!(admission(false, &roles(&["User"]), false), Some(false));
+        assert_eq!(admission(false, &roles(&["clients"]), false), None);
+        assert_eq!(admission(false, &roles(&["clients"]), true), Some(true));
+        assert_eq!(admission(false, &roles(&["clients", "user"]), true), Some(false));
+        assert_eq!(admission(false, &roles(&[]), true), None);
+    }
+
+    fn with_realm_roles(names: &[&str]) -> String {
+        craft_jwt(serde_json::json!({ "sub": "user-1", "realm_access": { "roles": names } }))
+    }
+
+    #[test]
+    fn refresh_drops_an_account_that_lost_its_role() {
+        let jwt = with_realm_roles(&["clients"]);
+        assert!(validate_refreshed_claims(&jwt, None, "app", "Admin", "user-1", false).is_none());
+        let fresh = validate_refreshed_claims(&jwt, None, "app", "Admin", "user-1", true).expect("admitted");
+        assert!(fresh.is_client);
+        assert!(validate_refreshed_claims(&with_realm_roles(&[]), None, "app", "Admin", "user-1", true).is_none());
+    }
+
+    #[test]
+    fn refresh_reads_roles_from_the_id_token_too() {
+        let access = craft_jwt(serde_json::json!({ "sub": "user-1" }));
+        let id = with_realm_roles(&["user"]);
+        let fresh = validate_refreshed_claims(&access, Some(&id), "app", "Admin", "user-1", false);
+        assert!(fresh.is_some_and(|f| !f.is_client));
+    }
+
+    async fn userinfo_server() -> String {
+        let app = Router::new().route(
+            "/userinfo",
+            get(|| async { Json(serde_json::json!({ "sub": "c1", "email": "c@x.test", "email_verified": false })) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/userinfo")
+    }
+
+    #[tokio::test]
+    async fn bearer_token_needs_a_role() {
+        let mut state = test_auth_state(HashMap::new());
+        state.userinfo_url = Some(userinfo_server().await);
+        state.allow_bearer_auth = true;
+        let mut headers = HeaderMap::new();
+        let value = format!("Bearer {}", with_realm_roles(&["clients"]));
+        headers.insert("authorization", HeaderValue::from_str(&value).unwrap());
+        assert!(bearer_user(&state, &headers).await.is_none());
+
+        state.admits_clients = true;
+        let user = bearer_user(&state, &headers).await.expect("admitted");
+        assert!(user.is_client);
+        assert_eq!(user.email, None);
+    }
+
+    #[tokio::test]
+    async fn client_session_is_reported() {
+        let users = [testing::TestUser { sub: "c1", is_admin: false, email: None }];
+        let state = testing::state_with_client_sessions("APP", "app", "http://app.test", &users, &["c1"]);
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", HeaderValue::from_static("APP_session=c1"));
+        let Json(info) = session_info(State(state), headers).await;
+        assert!(info.is_client);
     }
 }
