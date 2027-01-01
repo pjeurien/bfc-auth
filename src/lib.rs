@@ -1,7 +1,3 @@
-use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
-    Aes256Gcm, Nonce as EncryptionNonce,
-};
 use axum::{
     extract::{Query, Request, State},
     http::{
@@ -25,213 +21,20 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const LOGIN_TTL: Duration = Duration::from_secs(300);
-const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
-const PERSISTENT_SESSION_TTL_SECS: u64 = 30 * 24 * 3600; // 30 days
+/// Upper bound only: Keycloak decides when a sign-in ends, via revalidation.
+const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Longer ID tokens are left out of the sign-out URL so it fits proxy header buffers.
+const MAX_ID_TOKEN_HINT: usize = 3500;
 /// How often a browser session's claims are revalidated with the IdP (FLEET-SESSION).
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(300);
 const BEARER_CACHE_TTL: Duration = Duration::from_secs(60);
 
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 fn hash_session_id(sid: &str) -> String {
     hex::encode(Sha256::digest(sid.as_bytes()))
-}
-
-#[derive(Clone)]
-struct SessionCrypto {
-    cipher: Arc<Aes256Gcm>,
-}
-
-impl SessionCrypto {
-    fn new(key: &[u8]) -> Self {
-        Self {
-            cipher: Arc::new(
-                Aes256Gcm::new_from_slice(key).expect("SESSION_ENCKEY must be 32 bytes"),
-            ),
-        }
-    }
-
-    fn from_env(prefix: &str) -> Option<Self> {
-        let var = format!("{prefix}_SESSION_ENCKEY");
-        let value = env_opt(&var)?;
-        let key = hex::decode(&value)
-            .unwrap_or_else(|_| panic!("{var} must be 64 hex characters"));
-        assert_eq!(key.len(), 32, "{var} must decode to 32 bytes");
-        Some(Self::new(&key))
-    }
-
-    fn encrypt(&self, sid_hash: &str, refresh_token: &str) -> Option<String> {
-        let nonce_id = uuid::Uuid::new_v4();
-        let nonce = &nonce_id.as_bytes()[..12];
-        let ciphertext = self
-            .cipher
-            .encrypt(
-                EncryptionNonce::from_slice(nonce),
-                Payload {
-                    msg: refresh_token.as_bytes(),
-                    aad: sid_hash.as_bytes(),
-                },
-            )
-            .ok()?;
-        let mut combined = Vec::with_capacity(12 + ciphertext.len());
-        combined.extend_from_slice(nonce);
-        combined.extend_from_slice(&ciphertext);
-        Some(base64::engine::general_purpose::STANDARD.encode(combined))
-    }
-
-    fn decrypt(&self, sid_hash: &str, encoded: &str) -> Option<String> {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .ok()?;
-        if bytes.len() <= 12 {
-            return None;
-        }
-        let (nonce, ciphertext) = bytes.split_at(12);
-        let plaintext = self
-            .cipher
-            .decrypt(
-                EncryptionNonce::from_slice(nonce),
-                Payload {
-                    msg: ciphertext,
-                    aad: sid_hash.as_bytes(),
-                },
-            )
-            .ok()?;
-        String::from_utf8(plaintext).ok()
-    }
-}
-
-/// Creates the SQLite `web_sessions` table for persistent encrypted sessions.
-/// Session IDs are stored as SHA-256 hashes and refresh tokens are AES-256-GCM encrypted.
-pub fn init_sessions_table(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "
-        CREATE TABLE IF NOT EXISTS web_sessions (
-            sid_hash TEXT PRIMARY KEY,
-            sub TEXT NOT NULL,
-            username TEXT NOT NULL,
-            is_admin INTEGER NOT NULL DEFAULT 0,
-            refresh_token_enc TEXT NOT NULL DEFAULT '',
-            expires_at_unix INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_web_sessions_exp ON web_sessions(expires_at_unix);
-        ",
-    )
-}
-
-fn persist_session(
-    db: Option<&Arc<Mutex<rusqlite::Connection>>>,
-    crypto: Option<&SessionCrypto>,
-    sid_hash: &str,
-    sub: &str,
-    username: &str,
-    is_admin: bool,
-    refresh_token: Option<&str>,
-    expires_at_unix: i64,
-) {
-    let (Some(db), Some(crypto), Some(rt)) = (db, crypto, refresh_token) else {
-        return;
-    };
-    let Some(enc) = crypto.encrypt(sid_hash, rt) else {
-        return;
-    };
-    if let Ok(conn) = db.lock() {
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO web_sessions
-             (sid_hash, sub, username, is_admin, refresh_token_enc, expires_at_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![
-                sid_hash,
-                sub,
-                username,
-                if is_admin { 1 } else { 0 },
-                enc,
-                expires_at_unix
-            ],
-        );
-    }
-}
-
-fn delete_persisted_session(db: Option<&Arc<Mutex<rusqlite::Connection>>>, sid_hash: &str) {
-    if let Some(db) = db {
-        if let Ok(conn) = db.lock() {
-            let _ = conn.execute(
-                "DELETE FROM web_sessions WHERE sid_hash = ?1",
-                rusqlite::params![sid_hash],
-            );
-        }
-    }
-}
-
-fn restore_sessions(
-    db: Option<&Arc<Mutex<rusqlite::Connection>>>,
-    crypto: Option<&SessionCrypto>,
-) -> HashMap<String, Session> {
-    let mut restored = HashMap::new();
-    let (Some(db), Some(crypto)) = (db, crypto) else {
-        return restored;
-    };
-    let now_unix = unix_now();
-    let now_instant = Instant::now();
-    let Ok(conn) = db.lock() else {
-        return restored;
-    };
-    let _ = conn.execute(
-        "DELETE FROM web_sessions WHERE expires_at_unix <= ?1",
-        rusqlite::params![now_unix],
-    );
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT sid_hash, sub, username, is_admin, refresh_token_enc, expires_at_unix
-         FROM web_sessions WHERE expires_at_unix > ?1",
-    ) else {
-        return restored;
-    };
-    let Ok(rows) = stmt.query_map(rusqlite::params![now_unix], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)? != 0,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?,
-        ))
-    }) else {
-        return restored;
-    };
-    for row in rows.flatten() {
-        let (sid_hash, sub, username, is_admin, rt_enc, exp_unix) = row;
-        let Some(refresh_token) = crypto.decrypt(&sid_hash, &rt_enc) else {
-            continue;
-        };
-        let remaining = (exp_unix - now_unix).max(0) as u64;
-        restored.insert(
-            sid_hash,
-            Session {
-                sub,
-                username,
-                is_admin,
-                email: None,
-                expires_at: now_instant + Duration::from_secs(remaining),
-                expires_at_unix: exp_unix,
-                refresh_token: Some(refresh_token),
-                // Force immediate revalidation on first request after restart.
-                validated_at: now_instant
-                    .checked_sub(REVALIDATE_INTERVAL + Duration::from_secs(1))
-                    .unwrap_or(now_instant),
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
-    }
-    restored
 }
 
 type OidcClient = CoreClient<
@@ -271,9 +74,6 @@ pub struct AuthConfig {
     pub default_origin: &'static str,
     /// Whether `x-bfc-internal-key` + `x-bfc-user-*` headers are accepted (default: true).
     pub allow_internal_headers: bool,
-    /// Whether to request `offline_access` scope during OIDC login (default: false;
-    /// can also be enabled via `<PREFIX>_OIDC_OFFLINE_ACCESS=true`).
-    pub request_offline_access: bool,
     /// Whether `Authorization: Bearer <token>` is validated via OIDC `/userinfo`
     /// (for native desktop clients like Big Office Suite; default: false).
     pub allow_bearer_auth: bool,
@@ -294,7 +94,6 @@ impl AuthConfig {
             display_name,
             default_origin,
             allow_internal_headers: true,
-            request_offline_access: false,
             allow_bearer_auth: false,
             audit_sink: None,
         }
@@ -302,11 +101,6 @@ impl AuthConfig {
 
     pub fn without_internal_headers(mut self) -> Self {
         self.allow_internal_headers = false;
-        self
-    }
-
-    pub fn with_offline_access(mut self) -> Self {
-        self.request_offline_access = true;
         self
     }
 
@@ -350,15 +144,11 @@ pub struct AuthState {
     logout_url: String,
     admin_role: String,
     secure_cookies: bool,
-    session_ttl: Duration,
     allow_internal_headers: bool,
-    request_offline_access: bool,
     allow_bearer_auth: bool,
     logins: Arc<Mutex<HashMap<String, PendingLogin>>>,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     bearer_cache: Arc<Mutex<HashMap<String, CachedBearer>>>,
-    db: Option<Arc<Mutex<rusqlite::Connection>>>,
-    session_crypto: Option<SessionCrypto>,
     audit_sink: Option<AuditSink>,
     internal_mcp_key: Option<String>,
 }
@@ -377,7 +167,8 @@ struct Session {
     is_admin: bool,
     email: Option<String>,
     expires_at: Instant,
-    expires_at_unix: i64,
+    /// Sent back to Keycloak on sign-out so it does not ask for confirmation.
+    id_token: Option<String>,
     /// Refresh token from the token endpoint; never sent to the browser.
     refresh_token: Option<String>,
     /// When the IdP last revalidated this session's claims.
@@ -407,23 +198,11 @@ struct CallbackQuery {
 }
 
 pub async fn configure(protected: Router, cfg: AuthConfig) -> Router {
-    let state = build_state(cfg, None).await;
+    let state = build_state(cfg).await;
     configure_with_state(state, protected)
 }
 
-pub async fn configure_with_db(
-    protected: Router,
-    cfg: AuthConfig,
-    db: Arc<Mutex<rusqlite::Connection>>,
-) -> Router {
-    let state = build_state(cfg, Some(db)).await;
-    configure_with_state(state, protected)
-}
-
-pub async fn build_state(
-    cfg: AuthConfig,
-    db: Option<Arc<Mutex<rusqlite::Connection>>>,
-) -> AuthState {
+pub async fn build_state(cfg: AuthConfig) -> AuthState {
     let prefix = cfg.env_prefix;
     let issuer = env_opt(&format!("{prefix}_OIDC_ISSUER"));
     let client_id = env_opt(&format!("{prefix}_OIDC_CLIENT_ID"));
@@ -481,26 +260,6 @@ pub async fn build_state(
         }
     };
 
-    let session_crypto = SessionCrypto::from_env(prefix);
-    if client.is_some() && db.is_some() && session_crypto.is_none() {
-        tracing::warn!(
-            "{prefix}_SESSION_ENCKEY is not set: web sessions are memory-only and will not survive restart"
-        );
-    }
-    let default_ttl_secs = if db.is_some() && session_crypto.is_some() {
-        PERSISTENT_SESSION_TTL_SECS
-    } else {
-        SESSION_TTL.as_secs()
-    };
-    let session_ttl_secs = env_opt(&format!("{prefix}_SESSION_TTL_SECS"))
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s >= 300)
-        .unwrap_or(default_ttl_secs);
-    let request_offline_access = cfg.request_offline_access
-        || env_opt(&format!("{prefix}_OIDC_OFFLINE_ACCESS"))
-            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-    let restored = restore_sessions(db.as_ref(), session_crypto.as_ref());
-
     AuthState {
         client,
         client_id: client_id_str,
@@ -514,15 +273,11 @@ pub async fn build_state(
         userinfo_url,
         logout_url,
         admin_role,
-        session_ttl: Duration::from_secs(session_ttl_secs),
         allow_internal_headers: cfg.allow_internal_headers,
-        request_offline_access,
         allow_bearer_auth: cfg.allow_bearer_auth,
         logins: Arc::new(Mutex::new(HashMap::new())),
-        sessions: Arc::new(Mutex::new(restored)),
+        sessions: Arc::new(Mutex::new(HashMap::new())),
         bearer_cache: Arc::new(Mutex::new(HashMap::new())),
-        db,
-        session_crypto,
         audit_sink: cfg.audit_sink,
         internal_mcp_key: env_opt("BFC_INTERNAL_MCP_KEY"),
     }
@@ -727,18 +482,14 @@ async fn login(State(state): State<AuthState>) -> Response {
         return Redirect::to("/").into_response();
     };
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-    let mut auth_req = client
+    let (auth_url, csrf_token, nonce) = client
         .authorize_url(
             CoreAuthenticationFlow::AuthorizationCode,
             CsrfToken::new_random,
             Nonce::new_random,
         )
         .add_scope(Scope::new("profile".to_string()))
-        .add_scope(Scope::new("email".to_string()));
-    if state.request_offline_access {
-        auth_req = auth_req.add_scope(Scope::new("offline_access".to_string()));
-    }
-    let (auth_url, csrf_token, nonce) = auth_req
+        .add_scope(Scope::new("email".to_string()))
         .set_pkce_challenge(pkce_challenge)
         .url();
 
@@ -865,8 +616,6 @@ async fn callback(
 
     let sid = random_token();
     let sid_hash = hash_session_id(&sid);
-    let ttl = state.session_ttl;
-    let exp_unix = unix_now() + ttl.as_secs() as i64;
     emit_auth_audit(
         &state,
         &sub,
@@ -879,16 +628,6 @@ async fn callback(
         "Signed in via Keycloak SSO",
         serde_json::json!({ "is_admin": is_admin, "client_id": state.client_id }),
     );
-    persist_session(
-        state.db.as_ref(),
-        state.session_crypto.as_ref(),
-        &sid_hash,
-        &sub,
-        &full_name,
-        is_admin,
-        refresh_token.as_deref(),
-        exp_unix,
-    );
     {
         let mut map = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -900,8 +639,8 @@ async fn callback(
                 username: full_name,
                 is_admin,
                 email,
-                expires_at: now + ttl,
-                expires_at_unix: exp_unix,
+                expires_at: now + SESSION_TTL,
+                id_token: Some(id_token.to_string()),
                 refresh_token,
                 validated_at: now,
                 refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -914,7 +653,7 @@ async fn callback(
     let sess_cookie = build_cookie(
         &cookie_name(&state.session_cookie_base, state.secure_cookies),
         &sid,
-        ttl.as_secs(),
+        SESSION_TTL.as_secs(),
         state.secure_cookies,
     );
     if let Ok(hv) = HeaderValue::from_str(&clear_login) {
@@ -929,14 +668,18 @@ async fn callback(
 async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Response {
     let ip = audit_client_ip(&headers);
     let sess_name = cookie_name(&state.session_cookie_base, state.secure_cookies);
+    let mut target = state.logout_url.clone();
     if let Some(sid) = read_cookie(&headers, &sess_name) {
         let sid_hash = hash_session_id(&sid);
         let removed = {
             let mut map = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&sid_hash).or_else(|| map.remove(&sid))
         };
-        delete_persisted_session(state.db.as_ref(), &sid_hash);
         if let Some(sess) = removed {
+            if let Some(hint) = sess.id_token.as_deref().filter(|t| t.len() <= MAX_ID_TOKEN_HINT) {
+                // A JWT is URL-safe, so it needs no encoding.
+                target = format!("{target}&id_token_hint={hint}");
+            }
             emit_auth_audit(
                 &state,
                 &sess.sub,
@@ -951,7 +694,7 @@ async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Response 
             );
         }
     }
-    let mut res = Redirect::to(&state.logout_url).into_response();
+    let mut res = Redirect::to(&target).into_response();
     let clear = build_cookie(&sess_name, "", 0, state.secure_cookies);
     if let Ok(hv) = HeaderValue::from_str(&clear) {
         res.headers_mut().append(SET_COOKIE, hv);
@@ -1162,16 +905,6 @@ async fn revalidate_session(state: &AuthState, sid: &str) -> Option<Session> {
         apply_refresh_outcome(s, fresh, rotated);
         s.clone()
     };
-    persist_session(
-        state.db.as_ref(),
-        state.session_crypto.as_ref(),
-        &key,
-        &updated.sub,
-        &updated.username,
-        updated.is_admin,
-        updated.refresh_token.as_deref(),
-        updated.expires_at_unix,
-    );
     Some(updated)
 }
 
@@ -1495,7 +1228,6 @@ pub mod testing {
         let client =
             CoreClient::from_provider_metadata(meta, ClientId::new(service_name.to_string()), None);
         let now = Instant::now();
-        let exp_unix = unix_now() + SESSION_TTL.as_secs() as i64;
         let sessions = users
             .iter()
             .map(|u| {
@@ -1507,7 +1239,7 @@ pub mod testing {
                         is_admin: u.is_admin,
                         email: u.email.map(str::to_string),
                         expires_at: now + SESSION_TTL,
-                        expires_at_unix: exp_unix,
+                        id_token: None,
                         refresh_token: None,
                         validated_at: now,
                         refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1528,15 +1260,11 @@ pub mod testing {
             logout_url: "/".to_string(),
             admin_role: "Admin".to_string(),
             secure_cookies: false,
-            session_ttl: SESSION_TTL,
             allow_internal_headers: true,
-            request_offline_access: false,
             allow_bearer_auth: false,
             logins: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(sessions)),
             bearer_cache: Arc::new(Mutex::new(HashMap::new())),
-            db: None,
-            session_crypto: None,
             audit_sink: None,
             internal_mcp_key: None,
         }
@@ -1627,7 +1355,7 @@ mod tests {
             is_admin: false,
             email: None,
             expires_at: Instant::now() + SESSION_TTL,
-            expires_at_unix: unix_now() + SESSION_TTL.as_secs() as i64,
+            id_token: None,
             refresh_token: refresh_token.map(str::to_string),
             validated_at,
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1655,15 +1383,11 @@ mod tests {
             logout_url: "/".to_string(),
             admin_role: "Admin".to_string(),
             secure_cookies: false,
-            session_ttl: SESSION_TTL,
             allow_internal_headers: true,
-            request_offline_access: false,
             allow_bearer_auth: false,
             logins: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(sessions)),
             bearer_cache: Arc::new(Mutex::new(HashMap::new())),
-            db: None,
-            session_crypto: None,
             audit_sink: None,
             internal_mcp_key: None,
         }
@@ -1890,52 +1614,6 @@ mod tests {
         assert!(authenticated_session(&state, &h).await.is_none());
     }
 
-    #[test]
-    fn sqlite_session_storage_hashes_sid_and_encrypts_refresh_token() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        init_sessions_table(&conn).unwrap();
-        let db = Arc::new(Mutex::new(conn));
-        let crypto = SessionCrypto::new(&[0x42u8; 32]);
-        let raw_sid = "raw-session-cookie-secret";
-        let sid_hash = hash_session_id(raw_sid);
-        let exp = unix_now() + 3600;
-
-        persist_session(
-            Some(&db),
-            Some(&crypto),
-            &sid_hash,
-            "sub-1",
-            "Alice",
-            true,
-            Some("secret-refresh-token"),
-            exp,
-        );
-
-        // Verify raw sid and plaintext refresh token are never stored in SQLite.
-        {
-            let guard = db.lock().unwrap();
-            let (stored_hash, stored_enc): (String, String) = guard
-                .query_row(
-                    "SELECT sid_hash, refresh_token_enc FROM web_sessions",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(stored_hash, sid_hash);
-            assert_ne!(stored_hash, raw_sid);
-            assert!(!stored_enc.contains("secret-refresh-token"));
-        }
-
-        // Verify restore decrypts the refresh token and marks session stale for revalidation.
-        let restored = restore_sessions(Some(&db), Some(&crypto));
-        let sess = restored.get(&sid_hash).expect("session restored");
-        assert_eq!(sess.sub, "sub-1");
-        assert_eq!(sess.username, "Alice");
-        assert!(sess.is_admin);
-        assert_eq!(sess.refresh_token.as_deref(), Some("secret-refresh-token"));
-        assert!(!session_validation_fresh(sess));
-    }
-
     #[tokio::test]
     async fn callback_handles_provider_error_without_code_gracefully() {
         use axum::body::Body;
@@ -1976,5 +1654,63 @@ mod tests {
             res.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
             Some("/?auth=failed")
         );
+    }
+
+    #[test]
+    fn session_lasts_one_day() {
+        assert_eq!(SESSION_TTL, Duration::from_secs(24 * 3600));
+    }
+
+    async fn location_of(state: AuthState, method: Method, uri: &str, sid: Option<&str>) -> String {
+        use tower::ServiceExt;
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::ORIGIN, "http://sheets.test");
+        if let Some(sid) = sid {
+            req = req.header(axum::http::header::COOKIE, format!("BIG_SHEETS_session={sid}"));
+        }
+        let res = configure_with_state(state, Router::new())
+            .oneshot(req.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        res.headers()[LOCATION].to_str().unwrap().to_string()
+    }
+
+    fn signed_in_state(id_token: Option<String>) -> AuthState {
+        let user = testing::TestUser { sub: "u1", is_admin: false, email: None };
+        let state =
+            testing::state_with_sessions("BIG_SHEETS", "big-sheets", "http://sheets.test", &[user]);
+        state.sessions.lock().unwrap().get_mut("u1").unwrap().id_token = id_token;
+        AuthState { logout_url: "https://idp.test/logout?client_id=big-sheets".into(), ..state }
+    }
+
+    #[tokio::test]
+    async fn login_never_asks_for_offline_access() {
+        std::env::set_var("BIG_SHEETS_OIDC_OFFLINE_ACCESS", "true");
+        let to = location_of(signed_in_state(None), Method::GET, "/api/auth/login", None).await;
+        assert!(to.contains("scope=openid"), "{to}");
+        assert!(!to.contains("offline_access"), "{to}");
+    }
+
+    #[tokio::test]
+    async fn logout_sends_id_token_hint() {
+        let state = signed_in_state(Some("head.body.sig".into()));
+        let to = location_of(state, Method::POST, "/api/auth/logout", Some("u1")).await;
+        assert!(to.contains("client_id=big-sheets"), "{to}");
+        assert!(to.ends_with("&id_token_hint=head.body.sig"), "{to}");
+    }
+
+    #[tokio::test]
+    async fn logout_without_id_token_still_signs_out() {
+        let to = location_of(signed_in_state(None), Method::POST, "/api/auth/logout", Some("u1")).await;
+        assert_eq!(to, "https://idp.test/logout?client_id=big-sheets");
+    }
+
+    #[tokio::test]
+    async fn logout_omits_oversized_id_token_hint() {
+        let state = signed_in_state(Some("a".repeat(4000)));
+        let to = location_of(state, Method::POST, "/api/auth/logout", Some("u1")).await;
+        assert!(!to.contains("id_token_hint"), "{}", to.len());
     }
 }

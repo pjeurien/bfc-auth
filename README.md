@@ -5,19 +5,24 @@ Shared Keycloak OIDC, session cookie, CSRF Origin, constant-time internal MCP ke
 ## Rust Usage
 
 ```rust
-let app = public.merge(
-    bfc_auth::configure(
-        protected,
-        bfc_auth::AuthConfig {
-            env_prefix: "BIG_BOOKMARKS",
-            service_name: "big-bookmarks",
-            display_name: "Big Bookmarks",
-            default_origin: "http://localhost:5180",
-        },
-    )
-    .await,
+let cfg = bfc_auth::AuthConfig::new(
+    "BIG_BOOKMARKS",          // environment variable prefix
+    "big-bookmarks",          // audit service slug
+    "Big Bookmarks",          // display name
+    "http://localhost:5180",  // default origin in development
 );
+let app = public.merge(bfc_auth::configure(protected, cfg).await);
 ```
+
+## Sessions
+
+Every app behaves the same; there are no per-app session settings.
+
+- The identity provider decides how long a sign-in lasts. Sessions are rechecked with it every
+  5 minutes and end at the latest one day after sign-in.
+- Sessions live in memory. After a restart the app signs the user back in through the provider.
+- Signing out ends the provider session, so other apps follow within 5 minutes.
+- `offline_access` is never requested.
 
 ## Suite-Wide Uniformity Audit
 

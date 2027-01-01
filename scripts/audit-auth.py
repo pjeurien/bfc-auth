@@ -158,6 +158,31 @@ def delegates_to_bfc_auth(app_dir, raw_auth):
     return has_dep and uses_crate
 
 
+def read_pin(app_dir):
+    """The bfc-auth git revision an app builds against, or None."""
+    cargo_toml = os.path.join(app_dir, "backend", "Cargo.toml")
+    if not os.path.exists(cargo_toml):
+        return None
+    match = re.search(
+        r'^[ \t]*bfc-auth[ \t]*=.*\brev[ \t]*=[ \t]*"([0-9a-f]+)"',
+        read_text(cargo_toml),
+        re.MULTILINE,
+    )
+    return match.group(1) if match else None
+
+
+def check_pins(pins):
+    """Every app must build against the same bfc-auth revision."""
+    groups = {}
+    for app, rev in sorted(pins.items()):
+        groups.setdefault(rev, []).append(app)
+    missing = groups.pop(None, [])
+    issues = [f"no pinned bfc-auth revision: {', '.join(missing)}"] if missing else []
+    if len(groups) > 1:
+        issues.extend(f"{rev[:7]}: {', '.join(apps)}" for rev, apps in sorted(groups.items()))
+    return issues
+
+
 def audit_app(app_dir):
     """Audit one app directory. A missing backend/src/auth.rs is a loud failure."""
     issues = []
@@ -218,6 +243,13 @@ def main():
         else:
             print(f"PASS  {app}")
 
+    pin_issues = check_pins({app: read_pin(os.path.join(REPOS_ROOT, app)) for app in apps})
+    if pin_issues:
+        failures.append(("bfc-auth versions", pin_issues))
+        print(f"FAIL  bfc-auth versions: {'; '.join(pin_issues)}")
+    else:
+        print("PASS  bfc-auth versions")
+
     crate_issues = audit_crate(CRATE_DIR)
     if crate_issues:
         failures.append(("bfc-auth", crate_issues))
@@ -227,7 +259,7 @@ def main():
 
     print(
         f"\nAudited {checked} Big Office apps plus the bfc-auth crate; "
-        f"{len(failures)} with auth uniformity issues."
+        f"{len(failures)} auth uniformity failures."
     )
     return 1 if failures else 0
 

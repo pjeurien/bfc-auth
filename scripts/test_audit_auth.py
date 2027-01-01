@@ -143,5 +143,21 @@ class MissingAuthFileTests(unittest.TestCase):
         self.assertEqual(audit_auth.audit_crate(audit_auth.CRATE_DIR), [])
 
 
+class PinTests(unittest.TestCase):
+    def test_equal_revisions_pass(self):
+        self.assertEqual(audit_auth.check_pins({"big-a": "abc123", "big-b": "abc123"}), [])
+
+    def test_two_revisions_name_both_groups(self):
+        issues = " ".join(
+            audit_auth.check_pins({"big-a": "abc123", "big-b": "def456", "big-c": "abc123"})
+        )
+        self.assertIn("abc123: big-a, big-c", issues)
+        self.assertIn("def456: big-b", issues)
+
+    def test_missing_revision_is_reported(self):
+        issues = " ".join(audit_auth.check_pins({"big-a": "abc123", "big-b": None}))
+        self.assertIn("big-b", issues)
+
+
 if __name__ == "__main__":
     unittest.main()
